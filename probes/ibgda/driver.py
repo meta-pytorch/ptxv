@@ -5,13 +5,13 @@
 
 # IBGDA ordering litmus driver. One process per node (srun -N2 -n2), GPU 0 on each node:
 # rank 0 = sender, rank 1 = receiver. Channel setup copies the mscclpp IBGDA benchmark
-# comms/mscclpp/bench/bench_ibgda.py: build_p2p_channels(..., ibgda=True), one IBGDA QP per
+# comms/ctranx/gin/bench/bench_ibgda.py: build_p2p_channels(..., ibgda=True), one IBGDA QP per
 # PortChannel. The kernel (ibgda_litmus.cu) is compiled here with nvcc against the same include
 # dirs KernelBuilder(..., ibgda=True) uses, and the cubin is kept for SASS inspection.
 #
 #   python driver.py --plans p0,p1,... --iters 100000 --out results.jsonl [--work DIR]
 import argparse
-import ctypes  # noqa: F401
+import ctypes
 import json
 import os
 import socket
@@ -217,7 +217,7 @@ def cfgs_for(plan, iters):
 
 
 def compile_cubin(work):
-    from comms.mscclpp.utils import doca_include_dir, kernel_include_dir
+    from comms.ctranx.gin.utils import doca_include_dir, kernel_include_dir
 
     nvcc = os.environ.get("NVCC", "nvcc")
     cubin = os.path.join(work, "ibgda_litmus.cubin")
@@ -251,17 +251,16 @@ def main():
     ap.add_argument("--work", default=os.environ.get("NIC_WORK", "/tmp/ptxv-nic"))
     args = ap.parse_args()
 
-    sys.path.insert(0, os.path.join(os.environ["MSL"], "comms", "mscclpp", "bench"))
-    import cuda_env  # noqa: F401  (fix CUDA_PATH before cupy)
-    import cupy as cp
-    import numpy as np
+    import torch
     import torch.distributed as dist
+    from cuda.bindings import runtime as cudart
 
     rank = int(os.environ["RANK"])
     dist.init_process_group(backend="gloo", rank=rank, world_size=2)
-    cp.cuda.Device(0).use()
-    from comms.mscclpp import CommGroup, EndpointConfig, GpuBuffer, IbgdaService
-    from comms.mscclpp._mscclpp import CppTransportFlags
+    torch.cuda.set_device(0)
+    from comms.ctranx.gin import CommGroup, EndpointConfig, GpuBuffer, IbgdaService
+    from comms.ctranx.gin._mscclpp import CppTransportFlags
+    from comms.ctranx.gin.utils import Kernel, pack
 
     work = os.path.join(args.work, f"r{rank}")
     os.makedirs(work, exist_ok=True)
@@ -270,9 +269,9 @@ def main():
     group = CommGroup(torch_group=dist.group.WORLD)
     peer = 1 - rank
     tran = group.my_ib_device(0)
-    buf = GpuBuffer(BUF_BYTES, dtype=cp.uint8)
+    buf = GpuBuffer(BUF_BYTES, dtype=torch.uint8)
     buf[:] = 0
-    cp.cuda.runtime.deviceSynchronize()
+    torch.cuda.synchronize()
 
     service = IbgdaService()
     comm = group.communicator
@@ -282,7 +281,7 @@ def main():
     conns = [comm.connect(ep, peer, c).get() for c in range(nqp)]
     tf = CppTransportFlags()
     tf |= tran
-    reg_local = comm.register_memory(buf.data.ptr, buf.nbytes, tf)
+    reg_local = comm.register_memory(buf.data_ptr(), buf.nbytes, tf)
     comm.send_memory(reg_local, peer, 1 << 20)
     reg_remote = comm.recv_memory(peer, 1 << 20).get()
     dst_id = service.add_memory(reg_remote)
@@ -292,22 +291,26 @@ def main():
         sem = comm.build_semaphore(conns[c], peer, c).get()
         chans.append(service.port_channel(service.add_semaphore(sem), dst_id, src_id))
     raw = b"".join(ch.device_handle().raw for ch in chans)
-    d_handles = cp.asarray(memoryview(raw), dtype=cp.uint8)
+    d_handles = torch.frombuffer(bytearray(raw), dtype=torch.uint8).cuda()
     group.barrier()
 
-    mod = cp.RawModule(path=cubin)
-    k_send = mod.get_function("probe_sender")
-    k_recv = mod.get_function("probe_receiver")
-    k_p7s = mod.get_function("p7_sender")
-    k_p7r = mod.get_function("p7_receiver")
-    k_info = mod.get_function("qp_info")
+    with open(cubin, "rb") as f:
+        image = f.read()
+    k_send = Kernel(image, "probe_sender")
+    k_recv = Kernel(image, "probe_receiver")
+    k_p7s = Kernel(image, "p7_sender")
+    k_p7r = Kernel(image, "p7_receiver")
+    k_info = Kernel(image, "qp_info")
 
-    info = cp.zeros(16 * nqp, dtype=cp.uint64)
-    k_info((1,), (32,), (d_handles, np.int32(nqp), info))
-    cp.cuda.runtime.deviceSynchronize()
+    def u64(value):
+        return ctypes.c_size_t(int(value))
+
+    info = torch.zeros(16 * nqp, dtype=torch.uint64, device="cuda")
+    k_info.launch_kernel(pack(d_handles, nqp, info), 1, 32, 0, None)
+    torch.cuda.synchronize()
     qinfo = []
     for c in range(nqp):
-        o = [int(x) for x in info[16 * c : 16 * c + 16].get()]
+        o = info[16 * c : 16 * c + 16].tolist()
         d = dict(
             nic_handler=o[0],
             qp_mem_type=o[1],
@@ -334,13 +337,15 @@ def main():
             "sink",
         ):
             try:
-                a = cp.cuda.runtime.pointerGetAttributes(int(d[key], 16))
+                err, a = cudart.cudaPointerGetAttributes(int(d[key], 16))
+                if err != cudart.cudaError_t.cudaSuccess:
+                    raise RuntimeError(err)
                 d[key + "_memtype"] = {
                     0: "unregistered",
                     1: "host",
                     2: "device",
                     3: "managed",
-                }.get(a.type, a.type)
+                }.get(int(a.type), a.type)
             except Exception as e:  # noqa: BLE001
                 d[key + "_memtype"] = f"err {e}"
         qinfo.append(d)
@@ -354,9 +359,9 @@ def main():
         env={
             k: os.environ.get(k)
             for k in (
-                "MSCCLPP_IB_OOO_DP",
-                "MSCCLPP_HCA_DEVICES",
-                "MSCCLPP_IB_GID_INDEX",
+                "CTRANX_GIN_IB_OOO_DP",
+                "CTRANX_GIN_HCA_DEVICES",
+                "CTRANX_GIN_IB_GID_INDEX",
             )
         },
     )
@@ -378,66 +383,58 @@ def main():
         fout.flush()
         print(json.dumps(hdrs, indent=1), flush=True)
 
-    timeout = np.uint64(int(args.timeout_s * 1e9))
+    timeout = u64(args.timeout_s * 1e9)
     be_nic = None  # measured by p0
     cfg_id = 0
     for plan in args.plans.split(","):
         for cfg in cfgs_for(plan, args.iters):
             cfg_id += 1
             buf[DST_OFF:BUF_BYTES] = 0
-            res = cp.zeros(RES_N, dtype=cp.uint64)
-            cp.cuda.runtime.deviceSynchronize()
+            res = torch.zeros(RES_N, dtype=torch.uint64, device="cuda")
+            torch.cuda.synchronize()
             dist.barrier()
             t0 = time.time()
             if cfg["mode"] == -7:
                 if rank == 0:
-                    k_p7s(
-                        (1,),
-                        (32,),
-                        (
-                            d_handles,
-                            buf,
-                            res,
-                            np.int32(cfg["nfa"]),
-                            np.int32(32),
-                            timeout,
-                        ),
+                    k_p7s.launch_kernel(
+                        pack(d_handles, buf, res, cfg["nfa"], 32, timeout),
+                        1,
+                        32,
+                        0,
+                        None,
                     )
                 else:
                     addend = 1 if (be_nic is None or be_nic) else (1 << 32)
                     cfg["gpu_addend"] = addend
-                    k_p7r(
-                        (1,),
-                        (1024,),
-                        (
-                            buf,
-                            res,
-                            np.int32(cfg["gpu_on"]),
-                            np.uint64(1 << 14),
-                            np.uint64(addend),
-                            timeout,
-                        ),
+                    k_p7r.launch_kernel(
+                        pack(buf, res, cfg["gpu_on"], u64(1 << 14), u64(addend), timeout),
+                        1,
+                        1024,
+                        0,
+                        None,
                     )
             else:
                 kern = k_send if rank == 0 else k_recv
-                kern(
-                    (1,),
-                    (1024,),
-                    (
+                kern.launch_kernel(
+                    pack(
                         d_handles,
                         buf,
                         res,
-                        np.int32(cfg["mode"]),
-                        np.int32(cfg["variant"]),
-                        np.int32(cfg_id % 200 + 1),
-                        np.int32(cfg["iters"]),
-                        np.uint64(cfg["size"]),
+                        cfg["mode"],
+                        cfg["variant"],
+                        cfg_id % 200 + 1,
+                        cfg["iters"],
+                        u64(cfg["size"]),
                         timeout,
                     ),
+                    1,
+                    1024,
+                    0,
+                    None,
                 )
-            cp.cuda.runtime.deviceSynchronize()
+            torch.cuda.synchronize()
             wall = time.time() - t0
-            r = [int(x) for x in res.get()]
+            r = res.tolist()
             allr = [None, None]
             dist.all_gather_object(allr, dict(res=r, cfg=cfg, wall=wall))
             if rank == 0:

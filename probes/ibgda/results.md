@@ -15,7 +15,7 @@ Site-specific run scripts and the raw records are kept outside the public tree.
   doorbell and writes the doorbell record), SQ and CQ in device memory (1024 entries each),
   doorbell register in host-mapped MMIO, IBTA ordering (`MSCCLPP_IB_OOO_DP` unset).
 - Kernel: `ibgda_litmus.cu`, nvcc (CUDA 13.0) for sm_103a against the conda env's DOCA
-  headers (`comms.mscclpp.utils.doca_include_dir()`).
+  headers (`comms.ctranx.gin.utils.doca_include_dir()`).
 - Every iteration writes fresh tags (config, iteration, word); "stale" counts words holding an
   older iteration's tag or zero. N = iterations per configuration.
 
