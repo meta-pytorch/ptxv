@@ -274,22 +274,20 @@ def main():
     torch.cuda.synchronize()
 
     service = IbgdaService()
-    comm = group.communicator
     ep = EndpointConfig(tran)
     ep.ibgda = True
     nqp = 2
-    conns = [comm.connect(ep, peer, c).get() for c in range(nqp)]
+    conns = group.exchange.connect({peer: [ep] * nqp})[peer]
     tf = CppTransportFlags()
     tf |= tran
-    reg_local = comm.register_memory(buf.data_ptr(), buf.nbytes, tf)
-    comm.send_memory(reg_local, peer, 1 << 20)
-    reg_remote = comm.recv_memory(peer, 1 << 20).get()
+    reg_local = group.context.register_memory(buf.data_ptr(), buf.nbytes, tf)
+    reg_remote = group.exchange.exchange_memory(reg_local, [peer])[peer]
     dst_id = service.add_memory(reg_remote)
     src_id = service.add_memory(reg_local)
-    chans = []
-    for c in range(nqp):
-        sem = comm.build_semaphore(conns[c], peer, c).get()
-        chans.append(service.port_channel(service.add_semaphore(sem), dst_id, src_id))
+    chans = [
+        service.port_channel(service.add_semaphore(sem), dst_id, src_id)
+        for sem in group.exchange.build_semaphores({peer: conns})[peer]
+    ]
     raw = b"".join(ch.device_handle().raw for ch in chans)
     d_handles = torch.frombuffer(bytearray(raw), dtype=torch.uint8).cuda()
     group.barrier()
