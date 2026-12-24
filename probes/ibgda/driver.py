@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import time
+from datetime import timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -266,7 +267,7 @@ def main():
     os.makedirs(work, exist_ok=True)
     cubin, build = compile_cubin(work)
 
-    group = CommGroup(torch_group=dist.group.WORLD)
+    group = CommGroup(torch_group=dist.group.WORLD, timeout=timedelta(minutes=10))
     peer = 1 - rank
     tran = group.my_ib_device(0)
     buf = GpuBuffer(BUF_BYTES, dtype=torch.uint8)
